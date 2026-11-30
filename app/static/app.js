@@ -8,6 +8,9 @@ const state = {
   selectedPort: "P1",
   lastDecision: null,
   countdownTimer: null,
+  ccm: null,          // last /api/ccm drill payload (or {running:false})
+  ccmEvents: [],
+  ccmBusy: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -297,6 +300,249 @@ async function refresh(silent = true) {
     setConn(false, "连接失败");
     if (!silent) toast(err.message, "err");
   }
+  await refreshCcm(silent);
+}
+
+/* ------------------------------------------------------------------- CCM */
+const END_LABEL = { access: "本端", uplink: "上联端" };
+const CCM_ALARM_LABEL = { local_loss: "本端断流", remote_rdi: "远端通报" };
+
+function fmtDrillMs(ms) {
+  if (ms === null || ms === undefined) return "—";
+  const s = ms / 1000;
+  return `${s.toFixed(3)} s`;
+}
+
+function fmtClock(ms) {
+  const total = Math.floor(ms / 1000);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const frac = String(ms % 1000).padStart(3, "0");
+  const clock = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${frac}`;
+  return `演练时钟 ${clock}（${(ms / 1000).toFixed(3)} s）`;
+}
+
+async function refreshCcm(silent = true) {
+  try {
+    const drill = await api("/api/ccm");
+    state.ccm = drill;
+    renderCcm(drill);
+    if (drill.running) {
+      const ev = await api("/api/ccm/events?limit=60");
+      state.ccmEvents = ev.events || [];
+      renderCcmEvents(state.ccmEvents);
+    } else {
+      state.ccmEvents = [];
+      renderCcmEvents([]);
+    }
+  } catch (err) {
+    if (!silent) toast(err.message, "err");
+  }
+}
+
+function renderCcm(drill) {
+  const running = !!(drill && drill.running);
+  const snapshotHint = $("ccm-snapshot");
+  $("ccm-stop").disabled = !running;
+  document.querySelectorAll(".ccm-link-toggle, .ccm-step, #ccm-jump").forEach((b) => {
+    b.disabled = !running;
+  });
+  $("ccm-clock").textContent = running ? fmtClock(drill.now_ms) : "未开测";
+
+  const portSelect = $("ccm-port");
+  if (state.snapshot) {
+    const bound = state.snapshot.ports.filter((p) => p.bound);
+    const want = bound.map((p) => p.name).join(",");
+    if (portSelect.dataset.bound !== want) {
+      const previous = portSelect.value || state.selectedPort;
+      portSelect.innerHTML = "";
+      for (const p of bound) portSelect.appendChild(new Option(p.name, p.name));
+      portSelect.dataset.bound = want;
+      if (bound.some((p) => p.name === previous)) portSelect.value = previous;
+      else if (bound.length) portSelect.value = bound[0].name;
+    }
+    const sel = state.snapshot.ports.find((p) => p.name === portSelect.value);
+    $("ccm-current").textContent = sel && sel.bound ? fmtPair(sel.active) : "该口未绑定";
+    if (!running && sel && sel.bound) {
+      // Keep the uplink-end tag proposal in step with the chosen port.
+      if (portSelect.dataset.filled !== `${sel.name}:${sel.service_vid}:${sel.customer_vid}`) {
+        $("ccm-svid").value = sel.service_vid;
+        $("ccm-cvid").value = sel.customer_vid;
+        portSelect.dataset.filled = `${sel.name}:${sel.service_vid}:${sel.customer_vid}`;
+      }
+    }
+  }
+
+  if (!running) {
+    snapshotHint.textContent = "";
+    $("ccm-retained").innerHTML = '<li class="empty">开测时记录当前绑定与其他组合的剩余保留时间。</li>';
+    for (const end of ["access", "uplink"]) renderCcmEnd(end, null);
+    $("ccm-alarms").innerHTML =
+      '<li class="muted">开测后列出本端断流 / 远端通报的置位与清除时刻。</li>';
+    $("ccm-end-port").textContent = "—";
+    $("ccm-end-pair").textContent = "—";
+    for (const dir of ["uplink", "downlink"]) {
+      const st = $(`ccm-link-${dir}`);
+      st.textContent = "—";
+      st.className = "ccm-link-state";
+      const btn = document.querySelector(`.ccm-link-toggle[data-direction="${dir}"]`);
+      btn.textContent = "断开";
+    }
+    return;
+  }
+
+  snapshotHint.textContent = `已开测于 ${fmtDrillMs(0)} · 快照 ${fmtPair(drill.access_pair)} → ${fmtPair(drill.uplink_pair)}`;
+  $("ccm-end-port").textContent = drill.port;
+  $("ccm-end-pair").textContent = fmtPair(drill.uplink_pair);
+  renderCcmEnd("access", drill.ends.access);
+  renderCcmEnd("uplink", drill.ends.uplink);
+
+  for (const dir of ["uplink", "downlink"]) {
+    const up = drill.links[dir];
+    const st = $(`ccm-link-${dir}`);
+    st.textContent = up ? "通" : "断";
+    st.className = `ccm-link-state ${up ? "up" : "down"}`;
+    const btn = document.querySelector(`.ccm-link-toggle[data-direction="${dir}"]`);
+    btn.textContent = up ? "断开" : "恢复";
+  }
+
+  const host = $("ccm-retained");
+  host.innerHTML = "";
+  if (!drill.retained.length) {
+    host.appendChild(el("li", "empty", "没有仍保留的旧组合。"));
+  }
+  for (const ret of drill.retained) {
+    host.appendChild(
+      el("li", "", `保留 (${ret.svid},${ret.cvid}) · 剩余 ${fmtDrillMs(ret.remaining_ms)}（${fmtDrillMs(ret.expires_at_ms)} 到期）`)
+    );
+  }
+  for (const exp of drill.expired) {
+    host.appendChild(
+      el("li", "expired", `已到期 (${exp.svid},${exp.cvid}) · ${fmtDrillMs(exp.at_ms)}`)
+    );
+  }
+
+  const list = $("ccm-alarms");
+  list.innerHTML = "";
+  if (!drill.alarms.length) {
+    list.appendChild(el("li", "muted", "尚无告警变化。"));
+  }
+  for (const a of drill.alarms) {
+    const li = el("li");
+    li.appendChild(el("span", "ccm-alarm-time", fmtDrillMs(a.at_ms)));
+    li.appendChild(el("span", "ccm-alarm-end", END_LABEL[a.end] || a.end));
+    li.appendChild(el("span", "ccm-alarm-name", CCM_ALARM_LABEL[a.alarm] || a.alarm));
+    li.appendChild(
+      el(
+        "span",
+        `ccm-alarm-change ${a.value ? "raise" : "clear"}`,
+        a.value ? "置位" : "清除"
+      )
+    );
+    list.appendChild(li);
+  }
+}
+
+function renderCcmEnd(which, end) {
+  const card = $(`ccm-end-${which}`);
+  for (const alarm of ["local_loss", "remote_rdi"]) {
+    const node = card.querySelector(`.ccm-alarm[data-alarm="${alarm}"]`);
+    const value = node.querySelector(".alarm-value");
+    const since = node.querySelector(".alarm-since");
+    if (!end) {
+      node.classList.remove("active");
+      value.textContent = "—";
+      since.textContent = "";
+      continue;
+    }
+    const on = alarm === "local_loss" ? end.local_loss : end.remote_rdi;
+    node.classList.toggle("active", !!on);
+    value.textContent = on ? "有告警" : "正常";
+    if (alarm === "local_loss") {
+      since.textContent = on && end.local_loss_since_ms !== null
+        ? `自 ${fmtDrillMs(end.local_loss_since_ms)}`
+        : "";
+    } else {
+      since.textContent = on && end.remote_since_ms !== null
+        ? `自 ${fmtDrillMs(end.remote_since_ms)}`
+        : "";
+    }
+  }
+  card.querySelector(".ccm-tx").textContent = end ? end.tx_count : "0";
+  card.querySelector(".ccm-rx").textContent = end ? end.rx_count : "0";
+  card.querySelector(".ccm-last-rx").textContent = end
+    ? (end.ever_received ? fmtDrillMs(end.last_rx_ms) : "从未")
+    : "—";
+  card.querySelector(".ccm-next-rdi").textContent = end ? String(end.next_rdi) : "—";
+}
+
+function describeCcmEvent(ev) {
+  switch (ev.kind) {
+    case "drill_started":
+      return `开测 ${ev.port}: 绑定 (${ev.access_pair.join(",")})，上联端 (${ev.uplink_pair.join(",")})`;
+    case "advance":
+      return `推进 ${ev.ms} ms → ${fmtDrillMs(ev.target_ms)}`;
+    case "link_change":
+      return `${ev.direction} ${ev.up ? "恢复" : "断开"}`;
+    case "ccm_tx":
+      return `${END_LABEL[ev.end]} 发 CCM（${ev.direction}），RDI=${ev.rdi}`;
+    case "ccm_rx":
+      return `${END_LABEL[ev.end]} 收到 ${END_LABEL[ev.from_end]} 的 CCM，RDI=${ev.rdi}`;
+    case "ccm_drop":
+      return `${END_LABEL[ev.end]} 的 CCM 下行被丢弃：${ev.reason}`;
+    case "ccm_link_down":
+      return `${ev.direction} 已断，${END_LABEL[ev.end]} 的 CCM 未发出`;
+    case "ccm_not_received":
+      return `${END_LABEL[ev.end]} 未收到对端 CCM：${ev.reason}`;
+    case "loc_assert":
+      return `${END_LABEL[ev.end]} 本端断流置位`;
+    case "loc_clear":
+      return `${END_LABEL[ev.end]} 本端断流清除`;
+    case "rdi_change":
+      return `${END_LABEL[ev.end]} 远端通报${ev.value ? "置位" : "清除"}`;
+    case "retention_expired":
+      return `旧组合 (${ev.svid},${ev.cvid}) 到期`;
+    default:
+      return JSON.stringify(ev);
+  }
+}
+
+function renderCcmEvents(events) {
+  const host = $("ccm-events");
+  host.innerHTML = "";
+  if (!events.length) {
+    host.appendChild(el("li", "muted", "开测后这里记录演练的收发、通断与告警。"));
+    return;
+  }
+  const visible = state.ccm && state.ccm.running
+    ? events
+    : events.filter((e) => ["drill_started", "loc_assert", "loc_clear", "rdi_change", "link_change", "ccm_drop", "retention_expired"].includes(e.kind));
+  for (const ev of [...visible].reverse()) {
+    const li = el("li");
+    li.appendChild(el("span", "event-time", fmtDrillMs(ev.at_ms)));
+    li.appendChild(el("span", `event-kind kind-${ev.kind}`, ev.kind));
+    li.appendChild(el("span", "event-detail", describeCcmEvent(ev)));
+    host.appendChild(li);
+  }
+}
+
+async function ccmCall(path, body) {
+  if (state.ccmBusy) return null;
+  state.ccmBusy = true;
+  try {
+    const res = await api(path, { method: "POST", body: JSON.stringify(body || {}) });
+    if (res.drill) {
+      state.ccm = res.drill;
+      renderCcm(res.drill);
+    } else if (res.running === false) {
+      state.ccm = { running: false };
+      renderCcm(state.ccm);
+    }
+    return res;
+  } finally {
+    state.ccmBusy = false;
+  }
 }
 
 /* ------------------------------------------------------------- frame util */
@@ -465,6 +711,91 @@ function wireEvents() {
 
   $("frame-ingress").addEventListener("change", () => {
     updateFrameLen();
+  });
+
+  // ------------------------------------------------------------- CCM drill
+  $("ccm-port").addEventListener("change", () => {
+    const port = $("ccm-port").value;
+    const snap = state.snapshot;
+    const info = snap && snap.ports.find((p) => p.name === port);
+    if (info && info.bound && !(state.ccm && state.ccm.running)) {
+      $("ccm-svid").value = info.service_vid;
+      $("ccm-cvid").value = info.customer_vid;
+      $("ccm-port").dataset.filled = `${info.name}:${info.service_vid}:${info.customer_vid}`;
+    }
+  });
+
+  $("ccm-start").addEventListener("click", async () => {
+    const port = $("ccm-port").value;
+    if (!port) {
+      toast("没有已绑定的接入口，请先绑定", "err");
+      return;
+    }
+    try {
+      const res = await ccmCall("/api/ccm/start", {
+        port,
+        svid: Number($("ccm-svid").value),
+        cvid: Number($("ccm-cvid").value),
+      });
+      toast(`已开测 ${port}，快照当前绑定与旧组合剩余保留时间`, "ok");
+      await refreshCcm();
+      if (res) renderCcm(state.ccm);
+    } catch (err) {
+      toast(`开测失败：${err.message}`, "err");
+    }
+  });
+
+  $("ccm-stop").addEventListener("click", async () => {
+    try {
+      await api("/api/ccm/stop", { method: "POST", body: "{}" });
+      state.ccm = { running: false };
+      renderCcm(state.ccm);
+      toast("CCM 演练已停止", "ok");
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  document.querySelectorAll(".ccm-link-toggle").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const dir = btn.dataset.direction;
+      const drill = state.ccm;
+      if (!drill || !drill.running) return;
+      const up = !drill.links[dir];
+      try {
+        await ccmCall("/api/ccm/link", { direction: dir, up });
+        await refreshCcm();
+        const label = dir === "uplink" ? "上联端收" : "本端收";
+        toast(`${label}方向已${up ? "恢复" : "断开"}（演练 ${fmtDrillMs(state.ccm.now_ms)}）`, up ? "ok" : "err");
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+  });
+
+  document.querySelectorAll(".ccm-step").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await ccmCall("/api/ccm/advance", { ms: Number(btn.dataset.ms) });
+        await refreshCcm();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+  });
+
+  $("ccm-jump").addEventListener("click", async () => {
+    const ms = Number($("ccm-jump-ms").value);
+    if (!Number.isFinite(ms) || ms < 0) {
+      toast("快进毫秒数无效", "err");
+      return;
+    }
+    try {
+      await ccmCall("/api/ccm/advance", { ms });
+      await refreshCcm();
+    } catch (err) {
+      toast(err.message, "err");
+    }
   });
 }
 

@@ -136,13 +136,162 @@
       </div>
     </section>
 
+    <!-- ============================ CCM drill ============================ -->
+    <section class="panel ccm-panel">
+      <div class="panel-head">
+        <h2>CCM 演练</h2>
+        <span class="hint">每秒试发 CCM · 按毫秒推进 · 本端断流 / 远端通报</span>
+      </div>
+
+      <div class="ccm-layout">
+        <div class="ccm-setup">
+          <div class="panel-subhead">
+            <h3>开测</h3>
+            <span class="hint">取当前绑定与旧组合剩余保留时间</span>
+          </div>
+          <div class="form-grid">
+            <label>本端接入口 <small>已绑定</small>
+              <select id="ccm-port"></select>
+            </label>
+            <label class="ccm-current">当前绑定
+              <span id="ccm-current" class="mono">—</span>
+            </label>
+            <label>上联端外层 S-VID
+              <input id="ccm-svid" type="number" min="1" max="4094" value="100" />
+            </label>
+            <label>上联端内层 C-VID
+              <input id="ccm-cvid" type="number" min="1" max="4094" value="10" />
+            </label>
+            <div class="form-actions">
+              <button type="button" id="ccm-start" class="btn btn-primary">开测</button>
+              <button type="button" id="ccm-stop" class="btn btn-ghost" disabled>停止</button>
+              <span id="ccm-snapshot" class="hint"></span>
+            </div>
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="panel-subhead">
+            <h3>通断与时钟</h3>
+            <span class="hint" id="ccm-clock">未开测</span>
+          </div>
+          <div id="ccm-links" class="ccm-links">
+            <div class="ccm-link" data-direction="uplink">
+              <div class="ccm-link-text">
+                <strong>上联端收</strong>
+                <span class="hint">接入口 → 上联，按当前绑定压外层后须等于所填双标签</span>
+              </div>
+              <span class="ccm-link-state" id="ccm-link-uplink">—</span>
+              <button type="button" class="btn btn-chip ccm-link-toggle" data-direction="uplink" disabled>断开</button>
+            </div>
+            <div class="ccm-link" data-direction="downlink">
+              <div class="ccm-link-text">
+                <strong>本端收</strong>
+                <span class="hint">上联 → 接入口，按所填双标签下行须落到所选接入口</span>
+              </div>
+              <span class="ccm-link-state" id="ccm-link-downlink">—</span>
+              <button type="button" class="btn btn-chip ccm-link-toggle" data-direction="downlink" disabled>断开</button>
+            </div>
+          </div>
+          <div class="ccm-advance">
+            <button type="button" class="btn btn-ghost ccm-step" data-ms="100" disabled>+100 ms</button>
+            <button type="button" class="btn btn-ghost ccm-step" data-ms="500" disabled>+500 ms</button>
+            <button type="button" class="btn btn-ghost ccm-step" data-ms="1000" disabled>+1 s</button>
+            <button type="button" class="btn btn-ghost ccm-step" data-ms="3500" disabled>+3.5 s</button>
+            <label class="ccm-jump">
+              <span>快进</span>
+              <input id="ccm-jump-ms" type="number" min="0" step="100" value="10000" />
+              <span>ms</span>
+              <button type="button" id="ccm-jump" class="btn btn-ghost" disabled>推进</button>
+            </label>
+          </div>
+          <p class="hint form-note">
+            方向名按“哪端收”标注。单次推进上限 1 小时；内部按虚拟毫秒排序处理发送、收包、
+            3.5 秒超时和旧组合到期，快进与逐步推进的告警时刻一致。通断在按下瞬间生效，
+            不额外消耗演练时间。
+          </p>
+
+          <div class="panel-subhead ccm-retention-head">
+            <h3>旧组合保留</h3>
+            <span class="hint">随演练时间到期</span>
+          </div>
+          <ul id="ccm-retained" class="ccm-retained"></ul>
+        </div>
+
+        <div class="ccm-board">
+          <div class="ccm-ends">
+            <article class="ccm-end" id="ccm-end-access">
+              <header>
+                <span class="ccm-end-name">本端 · access</span>
+                <span class="ccm-end-port" id="ccm-end-port">—</span>
+              </header>
+              <div class="ccm-alarm" data-alarm="local_loss">
+                <span class="alarm-label">本端断流</span>
+                <span class="alarm-value">—</span>
+                <span class="alarm-since"></span>
+              </div>
+              <div class="ccm-alarm" data-alarm="remote_rdi">
+                <span class="alarm-label">远端通报</span>
+                <span class="alarm-value">—</span>
+                <span class="alarm-since"></span>
+              </div>
+              <footer>
+                <span>发 <b class="ccm-tx">0</b></span>
+                <span>收 <b class="ccm-rx">0</b></span>
+                <span>末次接收 <b class="ccm-last-rx">—</b></span>
+                <span>下一帧 RDI <b class="ccm-next-rdi">—</b></span>
+              </footer>
+            </article>
+            <article class="ccm-end" id="ccm-end-uplink">
+              <header>
+                <span class="ccm-end-name">上联端 · uplink</span>
+                <span class="ccm-end-port" id="ccm-end-pair">—</span>
+              </header>
+              <div class="ccm-alarm" data-alarm="local_loss">
+                <span class="alarm-label">本端断流</span>
+                <span class="alarm-value">—</span>
+                <span class="alarm-since"></span>
+              </div>
+              <div class="ccm-alarm" data-alarm="remote_rdi">
+                <span class="alarm-label">远端通报</span>
+                <span class="alarm-value">—</span>
+                <span class="alarm-since"></span>
+              </div>
+              <footer>
+                <span>发 <b class="ccm-tx">0</b></span>
+                <span>收 <b class="ccm-rx">0</b></span>
+                <span>末次接收 <b class="ccm-last-rx">—</b></span>
+                <span>下一帧 RDI <b class="ccm-next-rdi">—</b></span>
+              </footer>
+            </article>
+          </div>
+
+          <div class="panel-subhead">
+            <h3>告警变化时刻</h3>
+            <span class="hint">两端汇总，按演练时间排序</span>
+          </div>
+          <ol id="ccm-alarms" class="ccm-alarm-list">
+            <li class="muted">开测后列出本端断流 / 远端通报的置位与清除时刻。</li>
+          </ol>
+        </div>
+      </div>
+    </section>
+
     <!-- ============================ events ============================ -->
     <section class="panel event-panel">
       <div class="panel-head">
         <h2>事件</h2>
-        <span class="hint">最近 40 条</span>
+        <span class="hint">最近 40 条 · 普通帧转发</span>
       </div>
       <ol id="events" class="event-list"></ol>
+    </section>
+
+    <section class="panel ccm-event-panel">
+      <div class="panel-head">
+        <h2>CCM 事件</h2>
+        <span class="hint">演练独立记录 · 最近 60 条</span>
+      </div>
+      <ol id="ccm-events" class="event-list"></ol>
     </section>
   </main>
 

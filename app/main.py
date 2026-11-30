@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .ccm import CcmDrill, CcmError
 from .engine import EngineError, Switch
 
 DEFAULT_PORTS = ["P1", "P2", "P3", "P4"]
@@ -35,6 +36,10 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="QinQ Drill", version="1.0.0", lifespan=lifespan)
 engine = Switch(DEFAULT_PORTS, default_retention=DEFAULT_RETENTION)
+# CCM drill is an independent simulator: it snapshots the live engine when a
+# drill starts and then runs on its own virtual millisecond clock, so ordinary
+# frame injection never advances or perturbs the CCM timeline.
+ccm_drill: Optional[CcmDrill] = None
 
 
 def _engine_error(exc: EngineError) -> HTTPException:
@@ -42,6 +47,23 @@ def _engine_error(exc: EngineError) -> HTTPException:
         status_code=exc.status,
         detail={"code": exc.code, "message": exc.message},
     )
+
+
+def _ccm_error(exc: CcmError) -> HTTPException:
+    return HTTPException(
+        status_code=exc.status,
+        detail={"code": exc.code, "message": exc.message},
+    )
+
+
+def _require_ccm() -> CcmDrill:
+    if ccm_drill is None:
+        raise CcmError(
+            "CCM drill has not started; POST /api/ccm/start first",
+            code="ccm_not_started",
+            status=409,
+        )
+    return ccm_drill
 
 
 # --------------------------------------------------------------------- models
@@ -81,6 +103,24 @@ class ReclaimRequest(BaseModel):
 class UnbindRequest(BaseModel):
     port: str
     release_retention: bool = False
+
+
+class CcmStartRequest(BaseModel):
+    port: str = Field(..., description="bound access port; the access-end MEP")
+    svid: int = Field(..., ge=1, le=4094,
+                      description="uplink-end double tag: outer 802.1ad S-VID")
+    cvid: int = Field(..., ge=1, le=4094,
+                      description="uplink-end double tag: inner 802.1Q C-VID")
+
+
+class CcmAdvanceRequest(BaseModel):
+    ms: int = Field(..., ge=0, le=3_600_000,
+                    description="virtual milliseconds to advance")
+
+
+class CcmLinkRequest(BaseModel):
+    direction: str = Field(..., description="'uplink' (access->uplink) or 'downlink'")
+    up: bool = Field(..., description="True = restore, False = break")
 
 
 # --------------------------------------------------------------------- routes
@@ -172,8 +212,82 @@ def post_sweep() -> dict:
 
 @app.post("/api/reset")
 def post_reset() -> dict:
+    global ccm_drill
     engine.__init__(DEFAULT_PORTS, default_retention=engine.default_retention)
+    ccm_drill = None
     return {"ok": True, "state": engine.state()}
+
+
+# --------------------------------------------------------------- CCM drill
+@app.get("/api/ccm")
+def get_ccm() -> dict:
+    if ccm_drill is None:
+        return {"running": False}
+    return ccm_drill.to_dict()
+
+
+@app.get("/api/ccm/events")
+def get_ccm_events(limit: int = 200) -> dict:
+    if ccm_drill is None:
+        return {"running": False, "events": []}
+    limit = max(1, min(limit, 500))
+    data = ccm_drill.to_dict()
+    return {"running": True, "events": data["events"][-limit:]}
+
+
+@app.post("/api/ccm/start")
+def post_ccm_start(req: CcmStartRequest) -> dict:
+    """Start a drill from the port's *current* binding and its old pairs'
+    remaining retention."""
+    global ccm_drill
+    with engine._lock:
+        engine._sweep_locked()
+        port = engine.ports.get(req.port)
+        if port is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "unknown_port",
+                        "message": f"unknown port {req.port!r}"},
+            )
+        if port.active is None:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "port_unbound",
+                        "message": f"port {req.port} has no binding; bind it first"},
+            )
+        now = engine._now()
+        access_pair = port.active.pair
+        retained = [
+            (r.svid, r.cvid, int(max(0.0, r.expires_at - now) * 1000))
+            for r in port.retained
+        ]
+    ccm_drill = CcmDrill(req.port, access_pair, (req.svid, req.cvid), retained)
+    return {"ok": True, "drill": ccm_drill.to_dict()}
+
+
+@app.post("/api/ccm/advance")
+def post_ccm_advance(req: CcmAdvanceRequest) -> dict:
+    try:
+        drill = _require_ccm()
+        return {"ok": True, "drill": drill.advance(req.ms)}
+    except CcmError as exc:
+        raise _ccm_error(exc)
+
+
+@app.post("/api/ccm/link")
+def post_ccm_link(req: CcmLinkRequest) -> dict:
+    try:
+        drill = _require_ccm()
+        return {"ok": True, "drill": drill.set_link(req.direction, req.up)}
+    except CcmError as exc:
+        raise _ccm_error(exc)
+
+
+@app.post("/api/ccm/stop")
+def post_ccm_stop() -> dict:
+    global ccm_drill
+    ccm_drill = None
+    return {"ok": True, "running": False}
 
 
 # Static assets (kept last so /api routes win).
